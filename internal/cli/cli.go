@@ -5,10 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AbrahamCete/qedu-cli/internal/qedu"
 )
@@ -146,20 +147,20 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 		tipo        string
 		maxNotaStr  string
 		sortBy      string
-		limit       int
-		offset      int
+		limitStr    string
+		offsetStr   string
 		human       bool
 		timeout     time.Duration
 	)
-	fs.StringVar(&nivel, "nivel", "GRADO", "degree level: GRADO, MASTER, or ALL")
+	fs.StringVar(&nivel, "nivel", "GRADO", "degree level: GRADO, MASTER, or ALL (= GRADO + MASTER)")
 	fs.StringVar(&ccaa, "ccaa", "", "filter by autonomous community (accent-insensitive)")
 	fs.StringVar(&provincia, "provincia", "", "filter by province (accent-insensitive)")
 	fs.StringVar(&universidad, "universidad", "", "filter by university name (accent-insensitive)")
-	fs.StringVar(&tipo, "tipo", "", "filter by university type: publica or privada")
+	fs.StringVar(&tipo, "tipo", "", "filter by university ownership: publica or privada")
 	fs.StringVar(&maxNotaStr, "max-nota", "", "filter by maximum cutoff grade (0..14)")
 	fs.StringVar(&sortBy, "sort", "nota", "sort order: nota, titulo, or universidad")
-	fs.IntVar(&limit, "limit", defaultSearchLimit, "maximum results to return (0 = all)")
-	fs.IntVar(&offset, "offset", 0, "number of matching results to skip (client-side)")
+	fs.StringVar(&limitStr, "limit", strconv.Itoa(defaultSearchLimit), "maximum results to return (0 = all matching rows after offset; positive max 5000)")
+	fs.StringVar(&offsetStr, "offset", "0", "number of matching results to skip (client-side, base 10)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -184,12 +185,6 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 	if timeout <= 0 {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--timeout must be greater than 0"})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{
-		"nivel": true, "ccaa": true, "provincia": true, "universidad": true,
-		"tipo": true, "max-nota": true, "sort": true,
-	}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 	if len(pos) == 0 {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "search requires a <query> argument"})
 	}
@@ -197,25 +192,40 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "search accepts a single <query> argument (quote multi-word queries)"})
 	}
 
+	limit, err := parseStrictBase10Int(limitStr, "limit")
+	if err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+	offset, err := parseStrictBase10Int(offsetStr, "offset")
+	if err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+
 	var maxNota *float64
+	var maxNotaExact *big.Rat
 	if maxNotaStr != "" {
-		v, err := strconv.ParseFloat(strings.TrimSpace(maxNotaStr), 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			return writeError(a.Stderr, human, &qedu.ValidationError{Message: fmt.Sprintf("invalid max-nota %q: expected a finite number between 0 and 14", maxNotaStr)})
+		if qedu.HasInvalidInputText(maxNotaStr) {
+			return writeError(a.Stderr, human, &qedu.ValidationError{Message: "invalid max-nota: must be valid UTF-8 without control characters"})
+		}
+		rat, v, err := qedu.ParseBoundedCutoff([]byte(strings.TrimSpace(maxNotaStr)))
+		if err != nil {
+			return writeError(a.Stderr, human, &qedu.ValidationError{Message: fmt.Sprintf("invalid max-nota %q: %s", maxNotaStr, err.Error())})
 		}
 		maxNota = &v
+		maxNotaExact = rat
 	}
 
 	opts := qedu.SearchOptions{
-		Nivel:       nivel,
-		CCAA:        ccaa,
-		Provincia:   provincia,
-		Universidad: universidad,
-		Tipo:        tipo,
-		MaxNota:     maxNota,
-		Sort:        sortBy,
-		Limit:       limit,
-		Offset:      offset,
+		Nivel:        nivel,
+		CCAA:         ccaa,
+		Provincia:    provincia,
+		Universidad:  universidad,
+		Tipo:         tipo,
+		MaxNota:      maxNota,
+		MaxNotaExact: maxNotaExact,
+		Sort:         sortBy,
+		Limit:        limit,
+		Offset:       offset,
 	}
 	if err := qedu.ValidateSearchOptions(pos[0], opts); err != nil {
 		return writeError(a.Stderr, human, err)
@@ -273,16 +283,13 @@ func (a *App) runDetail(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: fmt.Sprintf("detail does not accept positional arguments (got %q)", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"tit": true, "centro": true, "univ": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
-	if strings.TrimSpace(codTit) == "" {
+	if codTit == "" {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--tit is required"})
 	}
-	if strings.TrimSpace(codCentro) == "" {
+	if codCentro == "" {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--centro is required"})
 	}
-	if strings.TrimSpace(codUniv) == "" {
+	if codUniv == "" {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--univ is required"})
 	}
 	if err := qedu.ValidateDegreeIDs(codTit, codCentro, codUniv); err != nil {
@@ -322,8 +329,8 @@ func (a *App) runInsertion(ctx context.Context, args []string) int {
 	fs.StringVar(&codTit, "tit", "", "degree code (codTit)")
 	fs.StringVar(&codCentro, "centro", "", "center code (codCentro)")
 	fs.StringVar(&codUniv, "univ", "", "university code (codUniv)")
-	fs.StringVar(&nivel, "nivel", "GRADO", "degree level: GRADO or MASTER")
-	fs.StringVar(&ambito, "ambito", "", "optional field-of-study code (codAmbito)")
+	fs.StringVar(&nivel, "nivel", "", "optional degree level assertion: GRADO or MASTER (resolved via detail when omitted)")
+	fs.StringVar(&ambito, "ambito", "", "optional field-of-study code assertion (resolved via detail when omitted)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -347,16 +354,13 @@ func (a *App) runInsertion(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: fmt.Sprintf("insertion does not accept positional arguments (got %q)", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"tit": true, "centro": true, "univ": true, "nivel": true, "ambito": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
-	if strings.TrimSpace(codTit) == "" {
+	if codTit == "" {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--tit is required"})
 	}
-	if strings.TrimSpace(codCentro) == "" {
+	if codCentro == "" {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--centro is required"})
 	}
-	if strings.TrimSpace(codUniv) == "" {
+	if codUniv == "" {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--univ is required"})
 	}
 	if err := qedu.ValidateInsertionOptions(codTit, codCentro, codUniv, nivel, ambito); err != nil {
@@ -412,10 +416,7 @@ func (a *App) runCompare(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: fmt.Sprintf("compare does not accept positional arguments (got %q)", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"ambito": true, "nivel": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
-	if strings.TrimSpace(ambito) == "" {
+	if ambito == "" {
 		return writeError(a.Stderr, human, &qedu.ValidationError{Message: "--ambito is required"})
 	}
 	if err := qedu.ValidateCompareField(ambito, nivel); err != nil {
@@ -446,17 +447,37 @@ func newFlagSet(name string) *flag.FlagSet {
 	return fs
 }
 
-func rejectExplicitEmptyFlags(fs *flag.FlagSet, names map[string]bool) error {
-	var foundErr error
-	fs.Visit(func(f *flag.Flag) {
-		if foundErr != nil {
-			return
+// parseStrictBase10Int parses a strict base-10 integer (rejecting octal 010/08, hex 0x10,
+// binary 0b11, underscores 1_0, plus prefixes, and whitespace/control characters).
+func parseStrictBase10Int(raw, flagName string) (int, error) {
+	if qedu.HasInvalidInputText(raw) {
+		return 0, &qedu.ValidationError{Message: fmt.Sprintf("invalid --%s: contains invalid UTF-8 or control characters", flagName)}
+	}
+	s := raw
+	if s == "" {
+		return 0, &qedu.ValidationError{Message: fmt.Sprintf("--%s must not be empty", flagName)}
+	}
+	start := 0
+	if s[0] == '-' {
+		start = 1
+		if len(s) == 1 {
+			return 0, &qedu.ValidationError{Message: fmt.Sprintf("invalid --%s %q: expected base-10 integer", flagName, raw)}
 		}
-		if names[f.Name] && strings.TrimSpace(f.Value.String()) == "" {
-			foundErr = &qedu.ValidationError{Message: fmt.Sprintf("--%s must not be empty", f.Name)}
+	}
+	digits := s[start:]
+	if len(digits) > 1 && digits[0] == '0' {
+		return 0, &qedu.ValidationError{Message: fmt.Sprintf("invalid --%s %q: leading zeros are not allowed (base-10 integer expected)", flagName, raw)}
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, &qedu.ValidationError{Message: fmt.Sprintf("invalid --%s %q: expected base-10 integer", flagName, raw)}
 		}
-	})
-	return foundErr
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, &qedu.ValidationError{Message: fmt.Sprintf("invalid --%s %q: integer out of range", flagName, raw)}
+	}
+	return v, nil
 }
 
 // EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--")
@@ -481,8 +502,13 @@ func EffectiveHumanFlag(args []string) bool {
 	return human
 }
 
+func canonicalFlagName(tok string) string {
+	return "--" + strings.TrimLeft(tok, "-")
+}
+
 // parseFlags allows flags and positional arguments in any order, strictly enforces "--",
-// and rejects option-looking tokens after value-taking flags.
+// rejects empty/whitespace values on EVERY value-flag occurrence (even if later overridden),
+// rejects invalid UTF-8 tokens, and rejects option-looking tokens after value-taking flags.
 func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
@@ -500,9 +526,24 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 		if tok == "-h" || tok == "--help" {
 			return nil, &qedu.ValidationError{Message: fmt.Sprintf("run 'qedu help %s' for command usage", fs.Name())}
 		}
-		if strings.Contains(tok, "=") {
-			flagArgs = append(flagArgs, tok)
-			continue
+		if eq := strings.IndexByte(tok, '='); eq >= 0 {
+			name := tok[:eq]
+			val := tok[eq+1:]
+			if valFlags[name] {
+				if !utf8.ValidString(val) {
+					return nil, &qedu.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(name))}
+				}
+				if strings.TrimSpace(val) == "" {
+					return nil, &qedu.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(name))}
+				}
+				flagArgs = append(flagArgs, tok)
+				continue
+			}
+			if boolFlags[name] {
+				flagArgs = append(flagArgs, tok)
+				continue
+			}
+			return nil, &qedu.ValidationError{Message: fmt.Sprintf("unknown flag %q", name)}
 		}
 		if boolFlags[tok] {
 			flagArgs = append(flagArgs, tok)
@@ -515,6 +556,12 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 			next := args[i+1]
 			if next == "--" || (strings.HasPrefix(next, "-") && next != "-") {
 				return nil, &qedu.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
+			}
+			if !utf8.ValidString(next) {
+				return nil, &qedu.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(tok))}
+			}
+			if strings.TrimSpace(next) == "" {
+				return nil, &qedu.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(tok))}
 			}
 			flagArgs = append(flagArgs, tok, next)
 			i++
@@ -539,20 +586,20 @@ Usage:
 Commands:
   search <query>                  Search Spanish university degrees & masters (client-side filtering/sorting/pagination)
   detail                          Fetch full degree details (places, ECTS, price/credit, cutoff grades, field code)
-  insertion                       Fetch graduate Social Security labor insertion & mean contribution base
+  insertion                       Fetch graduate Social Security labor insertion & mean contribution base (verified via detail)
   compare                         Compare field-of-study labor insertion by sex (Grado or Master)
   mcp                             Run read-only JSON-RPC 2.0 MCP server over stdio
   version                         Print CLI version
-  help [command]                  Show general or per-command help
+  help [command]                  Show general or per-command help (plain text)
 
 Common flags:
-  --human                         Terminal-safe human output (default: JSON)
+  --human                         Terminal-safe human output (default: JSON for data commands and version; help is text, mcp is JSON-RPC stdio)
   --timeout <duration>            Request timeout (default: 25s)
 
 Exit codes:
   0  Success
   1  Upstream, network, rate-limit (403/429), malformed response, or stdout write error
-  2  Invalid arguments, flags, numeric bounds, or invalid QEDU_BASE_URL
+  2  Invalid arguments, flags, numeric bounds, contradictory insertion metadata, or invalid QEDU_BASE_URL
   3  Degree, labor insertion, or field comparison data not found
 `
 	_, err := io.WriteString(w, usage)
@@ -566,20 +613,26 @@ func commandHelpText(cmd string) (string, bool) {
 			"       [--universidad <name>] [--tipo publica|privada] [--max-nota <0..14>]\n" +
 			"       [--sort nota|titulo|universidad] [--limit 20] [--offset 0] [--human] [--timeout 25s]\n" +
 			"Note: Upstream QEDU ignores offset and returns all matches; filtering, sorting, offset, and limit run client-side.\n" +
+			"ALL queries GRADO + MASTER (double degrees, double masters, and doctorates are separate portal levels).\n" +
+			"--limit 0 returns all matching rows after offset (positive maximum is 5000); --limit and --offset require base-10 integers.\n" +
 			"When --max-nota is set, entries without a numeric cutoff grade (N/A) are excluded.\n", true
 	case "detail":
 		return "Usage: qedu detail --tit <codTit> --centro <codCentro> --univ <codUniv> [--human] [--timeout 25s]\n" +
 			"Fetch full degree card from QEDU (places, ECTS credits, price per credit, current/previous cutoff grades, field code).\n", true
 	case "insertion":
 		return "Usage: qedu insertion --tit <codTit> --centro <codCentro> --univ <codUniv> [--nivel GRADO|MASTER] [--ambito <cod>] [--human] [--timeout 25s]\n" +
-			"Fetch Social Security affiliation rate, self-employed %, permanent contracts %, university contribution group %, and mean contribution base (base media de cotización, NOT average salary).\n", true
+			"Verifies the degree tuple via QEDU detail (resolving level and field_code automatically when omitted, or rejecting mismatches with exit 2),\n" +
+			"then fetches Social Security indicators 4 years after graduation (affiliation rate, self-employed %, permanent contracts %,\n" +
+			"university contribution group %, and annual mean contribution base — base media de cotización, NOT average salary).\n", true
 	case "compare":
 		return "Usage: qedu compare --ambito <codAmbito> [--nivel G|M] [--human] [--timeout 25s]\n" +
-			"Compare labor insertion indicators by sex (Hombre / Mujer / Ambos sexos) for a QEDU field of study.\n", true
+			"Compare labor insertion indicators 4 years after graduation by sex (Hombre / Mujer / Ambos sexos) for a QEDU field of study.\n", true
 	case "mcp":
 		return "Usage: qedu mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
 	case "version":
-		return "Usage: qedu version [--human]\nPrint the CLI version.\n", true
+		return "Usage: qedu version [--human]\nPrint the CLI version (JSON by default, plain text with --human).\n", true
+	case "help":
+		return "Usage: qedu help [command]\nShow general usage or detailed help for one command (search, detail, insertion, compare, mcp, version, help).\n", true
 	default:
 		return "", false
 	}

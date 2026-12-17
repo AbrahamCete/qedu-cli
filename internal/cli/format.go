@@ -71,7 +71,7 @@ func writeJSON(w io.Writer, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	_, err := w.Write(buf.Bytes())
+	_, err := w.Write(escapeJSONDisplayControls(buf.Bytes()))
 	return err
 }
 
@@ -166,13 +166,20 @@ func renderDetailHuman(w io.Writer, d *qedu.DegreeDetail) error {
 
 func renderInsertionHuman(w io.Writer, ins *qedu.LaborInsertion) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "QEDU Labor Insertion — tit=%s centro=%s univ=%s [%s]\n",
+	header := fmt.Sprintf("QEDU Labor Insertion — tit=%s centro=%s univ=%s [%s]",
 		sanitizeText(ins.CodTit), sanitizeText(ins.CodCentro), sanitizeText(ins.CodUniv), sanitizeText(ins.Level))
+	if ins.FieldCode != "" {
+		header += fmt.Sprintf(" ambito=%s", sanitizeText(ins.FieldCode))
+	}
+	fmt.Fprintln(&buf, header)
 	fmt.Fprintf(&buf, "Social Security affiliation rate:      %s\n", formatFloat(ins.AffiliationRatePct, ins.AffiliationRateRaw, "%"))
 	fmt.Fprintf(&buf, "Self-employed (autónomos):             %s\n", formatFloat(ins.SelfEmployedPct, ins.SelfEmployedRaw, "%"))
 	fmt.Fprintf(&buf, "Permanent contract (indefinidos):      %s\n", formatFloat(ins.PermanentContractPct, ins.PermanentContractRaw, "%"))
 	fmt.Fprintf(&buf, "University contribution group:         %s\n", formatFloat(ins.UniversityContributionGroupPct, ins.UniversityContributionGroupRaw, "%"))
 	fmt.Fprintf(&buf, "Mean contribution base (EUR/year):     %s\n", formatFloat(ins.ContributionBaseEUR, ins.ContributionBaseRaw, " EUR"))
+	if ins.ScopeNote != "" {
+		fmt.Fprintf(&buf, "Scope: %s\n", sanitizeText(ins.ScopeNote))
+	}
 	fmt.Fprintf(&buf, "Note: %s\n", sanitizeText(ins.TerminologyNote))
 	_, err := w.Write(buf.Bytes())
 	return err

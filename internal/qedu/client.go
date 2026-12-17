@@ -21,14 +21,15 @@ const (
 	// Note: the legacy qedu.universidades.gob.es domain no longer resolves.
 	DefaultBaseURL = "https://www.ciencia.gob.es"
 
-	qeduEndpointPath   = "/home/qedu/main/zona02/0"
-	defaultHTTPTimeout = 25 * time.Second
-	defaultRetryDelay  = 400 * time.Millisecond
-	maxRetryAfterSecs  = 5
-	maxRetryAfterDelay = time.Duration(maxRetryAfterSecs) * time.Second
-	maxRedirects       = 4
-	maxResponseBytes   = 16 << 20 // 16 MiB decompressed cap (full GRADO+MASTER catalog is ~4.7 MiB)
-	userAgent          = "qedu-cli/0.1 (+https://github.com/AbrahamCete/qedu-cli)"
+	qeduEndpointPath     = "/home/qedu/main/zona02/0"
+	defaultHTTPTimeout   = 25 * time.Second
+	defaultRetryDelay    = 400 * time.Millisecond
+	maxRetryAfterSecs    = 5
+	maxRetryAfterDelay   = time.Duration(maxRetryAfterSecs) * time.Second
+	maxRetryAfterHintLen = 64
+	maxRedirects         = 4
+	maxResponseBytes     = 16 << 20 // 16 MiB decompressed cap (full GRADO+MASTER catalog is ~4.7 MiB)
+	userAgent            = "qedu-cli/0.1 (+https://github.com/AbrahamCete/qedu-cli)"
 )
 
 type nonRetryableError struct {
@@ -44,7 +45,12 @@ type ClientOption func(*Client)
 // WithBaseURL overrides the upstream origin (loopback-only when coming from env).
 func WithBaseURL(raw string) ClientOption {
 	return func(c *Client) {
-		c.baseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if canon, err := ValidateLoopbackBaseURL(trimmed); err == nil {
+			c.baseURL = canon
+			return
+		}
+		c.baseURL = trimmed
 	}
 }
 
@@ -96,8 +102,12 @@ func equalFoldASCII(a, b string) bool {
 
 // ValidateLoopbackBaseURL strictly validates a QEDU_BASE_URL override for local testing only.
 // Rejects non-loopback hosts, Unicode lookalikes, unbracketed IPv6 authorities,
-// userinfo, queries, ForceQuery, fragments, and empty ports.
+// userinfo, queries, ForceQuery, fragments, empty ports, and invalid UTF-8/controls.
+// Canonicalizes scheme and loopback host to lowercase ASCII so proxy/origin checks are uniform.
 func ValidateLoopbackBaseURL(raw string) (string, error) {
+	if HasInvalidInputText(raw) {
+		return "", &ValidationError{Message: "QEDU_BASE_URL must be valid UTF-8 without control characters"}
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", &ValidationError{Message: "QEDU_BASE_URL must not be empty"}
@@ -109,7 +119,8 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if err != nil {
 		return "", &ValidationError{Message: "QEDU_BASE_URL is not a valid URL"}
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return "", &ValidationError{Message: "QEDU_BASE_URL must use http or https"}
 	}
 	if u.User != nil {
@@ -141,7 +152,27 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if !isLoopbackHost(host) {
 		return "", &ValidationError{Message: "QEDU_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
 	}
+
+	canonHost := canonicalLoopbackHost(host)
+	u.Scheme = scheme
+	if port != "" {
+		u.Host = net.JoinHostPort(canonHost, port)
+	} else if strings.Contains(canonHost, ":") {
+		u.Host = "[" + canonHost + "]"
+	} else {
+		u.Host = canonHost
+	}
 	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func canonicalLoopbackHost(host string) string {
+	if equalFoldASCII(host, "localhost") {
+		return "localhost"
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return strings.ToLower(ip.String())
+	}
+	return strings.ToLower(host)
 }
 
 func isLoopbackHost(host string) bool {
@@ -153,6 +184,14 @@ func isLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
 }
 
 // Client is a hardened read-only HTTP client for Spain's QEDU portal.
@@ -177,6 +216,12 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if isLoopbackBaseURL(c.baseURL) {
+			// Local loopback test overrides must never route through HTTP_PROXY/HTTPS_PROXY
+			// and must only ever dial verified loopback addresses across all hops.
+			tr.Proxy = nil
+			tr.DialContext = makeLoopbackDialContext(tr.DialContext)
+		}
 		c.httpClient = &http.Client{
 			Transport:     tr,
 			CheckRedirect: makeRedirectChecker(c.baseURL),
@@ -187,6 +232,47 @@ func NewClient(opts ...ClientOption) *Client {
 		c.httpClient = &cloned
 	}
 	return c
+}
+
+func makeLoopbackDialContext(baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || !isLoopbackHost(host) {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback transport refused non-loopback dial target"}}
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsLoopback() {
+				return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback transport refused non-loopback IP"}}
+			}
+			return baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		// Resolve ASCII localhost and verify every dialed IP is loopback.
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, "localhost")
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		dialed := false
+		for _, ipAddr := range ips {
+			if !ipAddr.IP.IsLoopback() {
+				continue
+			}
+			dialed = true
+			conn, derr := baseDial(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if !dialed {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "localhost did not resolve to a loopback IP"}}
+		}
+		return nil, lastErr
+	}
 }
 
 func canonicalPort(u *url.URL) string {
@@ -202,6 +288,7 @@ func canonicalPort(u *url.URL) string {
 // makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port).
 func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Request) error {
 	baseU, _ := url.Parse(baseRaw)
+	loopbackBase := baseU != nil && isLoopbackHost(baseU.Hostname())
 	return func(req *http.Request, via []*http.Request) error {
 		if len(via) > maxRedirects {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream exceeded redirect limit"}}
@@ -221,6 +308,18 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		}
 		if req.URL.User != nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained credentials (blocked)"}}
+		}
+		// Canonicalize case-only redirect hops (e.g. http://localhost -> http://LOCALHOST).
+		req.URL.Scheme = strings.ToLower(req.URL.Scheme)
+		if loopbackBase {
+			canonHost := canonicalLoopbackHost(req.URL.Hostname())
+			if p := req.URL.Port(); p != "" {
+				req.URL.Host = net.JoinHostPort(canonHost, p)
+			} else if strings.Contains(canonHost, ":") {
+				req.URL.Host = "[" + canonHost + "]"
+			} else {
+				req.URL.Host = canonHost
+			}
 		}
 		return nil
 	}
@@ -265,20 +364,19 @@ func (c *Client) Search(ctx context.Context, query string, opts SearchOptions) (
 	if body[0] != '[' {
 		return nil, &UpstreamError{Message: "QEDU search endpoint did not return a JSON array"}
 	}
-	var raw []rawTarjeta
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, &UpstreamError{Message: "QEDU search endpoint returned invalid JSON schema"}
-	}
 
-	normalized := normalizeTarjetas(raw)
-	filtered := filterAndSortDegrees(normalized, opts, sortKey)
-	totalMatching := len(filtered)
+	matched, upstreamTotal, err := streamDecodeSearchArray(body, nivel, opts)
+	if err != nil {
+		return nil, err
+	}
+	sortDegrees(matched, sortKey)
+	totalMatching := len(matched)
 
 	start := opts.Offset
 	if start > totalMatching {
 		start = totalMatching
 	}
-	page := filtered[start:]
+	page := matched[start:]
 	if opts.Limit > 0 && len(page) > opts.Limit {
 		page = page[:opts.Limit]
 	}
@@ -291,7 +389,7 @@ func (c *Client) Search(ctx context.Context, query string, opts SearchOptions) (
 		Nivel:          nivel,
 		Sort:           sortKey,
 		PaginationMode: "client_side",
-		UpstreamTotal:  len(normalized),
+		UpstreamTotal:  upstreamTotal,
 		TotalMatching:  totalMatching,
 		Offset:         opts.Offset,
 		Limit:          opts.Limit,
@@ -307,70 +405,84 @@ func (c *Client) Detail(ctx context.Context, codTit, codCentro, codUniv string) 
 	if err := ValidateDegreeIDs(codTit, codCentro, codUniv); err != nil {
 		return nil, err
 	}
-	t := strings.TrimSpace(codTit)
-	ce := strings.TrimSpace(codCentro)
-	u := strings.TrimSpace(codUniv)
 
 	form := url.Values{}
 	form.Set("action", "detalle")
-	form.Set("codTit", t)
-	form.Set("codCentro", ce)
-	form.Set("codUniv", u)
+	form.Set("codTit", codTit)
+	form.Set("codCentro", codCentro)
+	form.Set("codUniv", codUniv)
 
 	body, err := c.postFormJSON(ctx, form, "qedu_detail")
 	if err != nil {
 		return nil, err
 	}
 	if isEmptyJSONPayload(body) {
-		return nil, &NotFoundError{Message: fmt.Sprintf("degree not found for codTit=%s codCentro=%s codUniv=%s", t, ce, u)}
+		return nil, &NotFoundError{Message: fmt.Sprintf("degree not found for codTit=%s codCentro=%s codUniv=%s", codTit, codCentro, codUniv)}
 	}
 	if body[0] != '{' {
 		return nil, &UpstreamError{Message: "QEDU detail endpoint did not return a JSON object"}
 	}
-	var raw rawDetalle
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, &UpstreamError{Message: "QEDU detail endpoint returned invalid JSON schema"}
+	raw, modeledCount, err := decodeRawDetalle(body)
+	if err != nil {
+		return nil, &UpstreamError{Message: "QEDU detail endpoint returned invalid JSON schema: " + err.Error()}
 	}
-	return normalizeDetail(t, ce, u, raw)
+	return normalizeDetail(codTit, codCentro, codUniv, raw, modeledCount)
 }
 
 // Insertion fetches Social Security labor insertion statistics (`action=detalleIn`) for one degree.
+// It first verifies the tuple (codTit, codCentro, codUniv) via `action=detalle`, adopts the
+// authoritative level and field_code (ambito) from `detalle`, and rejects explicit caller
+// assertions that contradict the degree detail metadata.
 func (c *Client) Insertion(ctx context.Context, codTit, codCentro, codUniv, nivel, ambito string) (*LaborInsertion, error) {
 	if err := ValidateInsertionOptions(codTit, codCentro, codUniv, nivel, ambito); err != nil {
 		return nil, err
 	}
-	normNivel, err := NormalizeInsertionLevel(nivel)
+	reqNivel, err := NormalizeInsertionLevel(nivel)
 	if err != nil {
 		return nil, err
 	}
-	t := strings.TrimSpace(codTit)
-	ce := strings.TrimSpace(codCentro)
-	u := strings.TrimSpace(codUniv)
-	amb := strings.TrimSpace(ambito)
+
+	// Resolve authoritative tuple metadata via action=detalle before requesting detalleIn.
+	detail, err := c.Detail(ctx, codTit, codCentro, codUniv)
+	if err != nil {
+		return nil, err
+	}
+	resolvedLevel := strings.ToUpper(strings.TrimSpace(detail.Level))
+	if resolvedLevel == "" {
+		return nil, &UpstreamError{Message: fmt.Sprintf("QEDU detail endpoint did not report a degree level for codTit=%s codCentro=%s codUniv=%s", codTit, codCentro, codUniv)}
+	}
+	resolvedAmbito := strings.TrimSpace(detail.FieldCode)
+
+	if reqNivel != "" && reqNivel != resolvedLevel {
+		return nil, &ValidationError{Message: fmt.Sprintf("requested nivel %q does not match degree detail level %q for codTit=%s codCentro=%s codUniv=%s", reqNivel, resolvedLevel, codTit, codCentro, codUniv)}
+	}
+	if ambito != "" && (resolvedAmbito == "" || ambito != resolvedAmbito) {
+		return nil, &ValidationError{Message: fmt.Sprintf("requested ambito %q does not match degree detail field_code %q for codTit=%s codCentro=%s codUniv=%s", ambito, resolvedAmbito, codTit, codCentro, codUniv)}
+	}
 
 	form := url.Values{}
 	form.Set("action", "detalleIn")
-	form.Set("codTit", t)
-	form.Set("codCentro", ce)
-	form.Set("codUniv", u)
-	form.Set("nivel", normNivel)
-	form.Set("ambito", amb)
+	form.Set("codTit", codTit)
+	form.Set("codCentro", codCentro)
+	form.Set("codUniv", codUniv)
+	form.Set("nivel", resolvedLevel)
+	form.Set("ambito", resolvedAmbito)
 
 	body, err := c.postFormJSON(ctx, form, "qedu_insertion")
 	if err != nil {
 		return nil, err
 	}
 	if isEmptyJSONPayload(body) {
-		return nil, &NotFoundError{Message: fmt.Sprintf("labor insertion data not available for codTit=%s codCentro=%s codUniv=%s", t, ce, u)}
+		return nil, &NotFoundError{Message: fmt.Sprintf("labor insertion data not available for codTit=%s codCentro=%s codUniv=%s", codTit, codCentro, codUniv)}
 	}
 	if body[0] != '{' {
 		return nil, &UpstreamError{Message: "QEDU insertion endpoint did not return a JSON object"}
 	}
-	var raw rawDetalleIn
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, &UpstreamError{Message: "QEDU insertion endpoint returned invalid JSON schema"}
+	raw, modeledCount, err := decodeRawDetalleIn(body)
+	if err != nil {
+		return nil, &UpstreamError{Message: "QEDU insertion endpoint returned invalid JSON schema: " + err.Error()}
 	}
-	return normalizeInsertion(t, ce, u, normNivel, amb, raw)
+	return normalizeInsertion(codTit, codCentro, codUniv, resolvedLevel, resolvedAmbito, raw, modeledCount)
 }
 
 // CompareField fetches labor insertion comparison by sex for a field of study (`action=detalleAmb`).
@@ -382,11 +494,10 @@ func (c *Client) CompareField(ctx context.Context, ambito, nivel string) (*Field
 	if err != nil {
 		return nil, err
 	}
-	amb := strings.TrimSpace(ambito)
 
 	form := url.Values{}
 	form.Set("action", "detalleAmb")
-	form.Set("ambito", amb)
+	form.Set("ambito", ambito)
 	form.Set("nivel", normNivel)
 
 	body, err := c.postFormJSON(ctx, form, "qedu_compare_field")
@@ -394,20 +505,17 @@ func (c *Client) CompareField(ctx context.Context, ambito, nivel string) (*Field
 		return nil, err
 	}
 	if isEmptyJSONPayload(body) {
-		return nil, &NotFoundError{Message: fmt.Sprintf("field comparison data not available for ambito=%s nivel=%s", amb, normNivel)}
+		return nil, &NotFoundError{Message: fmt.Sprintf("field comparison data not available for ambito=%s nivel=%s", ambito, normNivel)}
 	}
 	if body[0] != '[' {
 		return nil, &UpstreamError{Message: "QEDU field comparison endpoint did not return a JSON array"}
 	}
-	var raw []rawDetalleAmb
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, &UpstreamError{Message: "QEDU field comparison endpoint returned invalid JSON schema"}
-	}
-	return normalizeFieldComparison(amb, normNivel, raw)
+	return streamDecodeCompareArray(body, ambito, normNivel)
 }
 
+// isEmptyJSONPayload recognizes QEDU's sole supported scalar absence sentinel (`""`).
 func isEmptyJSONPayload(trimmed []byte) bool {
-	return bytes.Equal(trimmed, []byte(`""`)) || bytes.Equal(trimmed, []byte("null"))
+	return bytes.Equal(trimmed, []byte(`""`))
 }
 
 func (c *Client) postFormJSON(ctx context.Context, form url.Values, routeLabel string) ([]byte, error) {
@@ -494,28 +602,27 @@ func (c *Client) doSinglePOST(ctx context.Context, endpoint, encodedBody, routeL
 
 	// Classify 403/429 immediately at headers without reading body or retrying.
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		raHint, _, _ := parseRetryAfterHeaders(resp.Header.Values("Retry-After"), c.nowFunc())
 		return nil, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Blocked:    true,
-			RetryAfter: ra,
+			RetryAfter: raHint,
 			Message:    fmt.Sprintf("QEDU blocked or rate-limited %s (HTTP %d)", routeLabel, resp.StatusCode),
 		}}
 	}
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
-		wait, ok := parseBoundedRetryAfter(ra, c.nowFunc())
+		raHint, wait, ok := parseRetryAfterHeaders(resp.Header.Values("Retry-After"), c.nowFunc())
 		if !ok {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
-				RetryAfter: ra,
+				RetryAfter: raHint,
 				Message:    fmt.Sprintf("QEDU service unavailable on %s (HTTP 503)", routeLabel),
 			}}
 		}
 		return nil, wait, &UpstreamError{
 			StatusCode: resp.StatusCode,
-			RetryAfter: ra,
+			RetryAfter: raHint,
 			Message:    fmt.Sprintf("QEDU service unavailable on %s (HTTP 503)", routeLabel),
 		}
 	}
@@ -553,6 +660,9 @@ func (c *Client) doSinglePOST(ctx context.Context, endpoint, encodedBody, routeL
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("QEDU response for %s was not valid JSON", routeLabel)}}
 	}
+	if HasUnpairedSurrogateEscape(trimmed) {
+		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("QEDU response for %s contained unpaired UTF-16 surrogate escape", routeLabel)}}
+	}
 	return trimmed, 0, nil
 }
 
@@ -579,34 +689,45 @@ func isMalformedRedirectError(err error) bool {
 	return false
 }
 
-// parseBoundedRetryAfter parses RFC 9110 Retry-After (unsigned delay-seconds or HTTP-date).
-func parseBoundedRetryAfter(val string, now time.Time) (time.Duration, bool) {
+// parseRetryAfterHeaders inspects all Retry-After header values per RFC 9110 §10.2.3.
+// Fails closed on multiple/conflicting headers or invalid/oversized values so untrusted
+// header text is never echoed and retry decisions never depend on header order.
+// Returns (safeHint, retryWait, allowRetry).
+func parseRetryAfterHeaders(values []string, now time.Time) (string, time.Duration, bool) {
+	if len(values) == 0 {
+		return "", 0, true
+	}
+	if len(values) > 1 {
+		return "", -1, false
+	}
+	val := strings.TrimSpace(values[0])
 	if val == "" {
-		return 0, true
+		return "", 0, true
 	}
-	allDigits := true
-	for i := 0; i < len(val); i++ {
-		if val[i] < '0' || val[i] > '9' {
-			allDigits = false
-			break
-		}
+	if len(val) > maxRetryAfterHintLen || HasInvalidInputText(val) {
+		return "", -1, false
 	}
-	if allDigits {
+	if isAllASCIIDigits(val) {
 		secs, err := strconv.ParseUint(val, 10, 64)
-		if err != nil || secs > maxRetryAfterSecs {
-			return -1, false
+		if err != nil {
+			return "", -1, false
 		}
-		return time.Duration(secs) * time.Second, true
+		if secs > maxRetryAfterSecs {
+			// Valid short informational hint, but exceeds retry ceiling.
+			return val, -1, false
+		}
+		return val, time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(val); err == nil {
 		d := t.Sub(now)
 		if d < 0 {
-			return 0, true
+			return val, 0, true
 		}
 		if d > maxRetryAfterDelay {
-			return -1, false
+			// Valid short informational hint, but exceeds retry ceiling.
+			return val, -1, false
 		}
-		return d, true
+		return val, d, true
 	}
-	return -1, false
+	return "", -1, false
 }

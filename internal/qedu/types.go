@@ -12,8 +12,11 @@ import (
 const (
 	sourceQEDU = "Ministerio de Ciencia, Innovación y Universidades — QEDU (www.ciencia.gob.es/qedu)"
 
-	// ContributionBaseNote clarifies QEDU's Social Security metric terminology honestly.
-	ContributionBaseNote = "QEDU reports baseMedia as Social Security mean contribution base (base media de cotización, EUR/year), not net or gross average salary (salario medio)."
+	// ContributionBaseNote clarifies QEDU's Social Security metric terminology and 4-year horizon honestly.
+	ContributionBaseNote = "QEDU labor insertion indicators refer to graduates 4 years after graduation. baseMedia is the annual Social Security mean contribution base (base media de cotización, EUR/year), not net or gross average salary (salario medio)."
+
+	// InsertionScopeNote documents how tuple identity is verified and the granularity of detalleIn.
+	InsertionScopeNote = "Degree tuple (cod_tit, cod_centro, cod_univ), level, and field_code are verified via QEDU action=detalle; upstream action=detalleIn reports degree-university Social Security indicators (not independently center-scoped) for graduates 4 years after graduation."
 
 	// PaginationNote documents that upstream QEDU ignores offset and returns the full match set.
 	PaginationNote = "Upstream QEDU ignores offset and returns the complete match set; filtering, sorting, offset, and limit are applied client-side."
@@ -56,6 +59,9 @@ type DegreeSummary struct {
 	ModalityCode       string   `json:"modality_code,omitempty"`
 	ForeignLanguage    *bool    `json:"foreign_language,omitempty"`
 	ForeignLanguageRaw string   `json:"foreign_language_raw,omitempty"`
+	Warnings           []string `json:"warnings,omitempty"`
+
+	cutoffExact *big.Rat
 }
 
 // SearchResult is the normalized response for `Search`.
@@ -109,6 +115,7 @@ type DegreeDetail struct {
 	AcademicYear           string   `json:"academic_year,omitempty"`
 	PreviousAcademicYear   string   `json:"previous_academic_year,omitempty"`
 	URL                    string   `json:"url,omitempty"`
+	Warnings               []string `json:"warnings,omitempty"`
 	Source                 string   `json:"source"`
 }
 
@@ -129,6 +136,8 @@ type LaborInsertion struct {
 	UniversityContributionGroupRaw string   `json:"university_contribution_group_raw,omitempty"`
 	ContributionBaseEUR            *float64 `json:"contribution_base_eur,omitempty"`
 	ContributionBaseRaw            string   `json:"contribution_base_raw,omitempty"`
+	Warnings                       []string `json:"warnings,omitempty"`
+	ScopeNote                      string   `json:"scope_note,omitempty"`
 	TerminologyNote                string   `json:"terminology_note"`
 	Source                         string   `json:"source"`
 }
@@ -144,6 +153,7 @@ type FieldComparisonRow struct {
 	UniversityContributionGroupRaw string   `json:"university_contribution_group_raw,omitempty"`
 	ContributionBaseEUR            *float64 `json:"contribution_base_eur,omitempty"`
 	ContributionBaseRaw            string   `json:"contribution_base_raw,omitempty"`
+	Warnings                       []string `json:"warnings,omitempty"`
 }
 
 // FieldComparison represents normalized field-of-study labor comparison by sex (`action=detalleAmb`).
@@ -159,15 +169,16 @@ type FieldComparison struct {
 
 // SearchOptions controls QEDU search filtering, sorting, and client-side pagination.
 type SearchOptions struct {
-	Nivel       string   // GRADO (default), MASTER, or ALL
-	CCAA        string   // accent-insensitive substring match
-	Provincia   string   // accent-insensitive substring match
-	Universidad string   // accent-insensitive substring match
-	Tipo        string   // publica or privada
-	MaxNota     *float64 // maximum cutoff grade (0..14); excludes entries without numeric cutoff
-	Sort        string   // nota (default), titulo, or universidad
-	Limit       int      // 0 = all matching (up to 5000); negative invalid
-	Offset      int      // 0..100000
+	Nivel        string   // GRADO (default), MASTER, or ALL (= GRADO + MASTER)
+	CCAA         string   // accent-insensitive substring match
+	Provincia    string   // accent-insensitive substring match
+	Universidad  string   // accent-insensitive substring match
+	Tipo         string   // publica or privada
+	MaxNota      *float64 // maximum cutoff grade (0..14); excludes entries without numeric cutoff
+	MaxNotaExact *big.Rat // optional exact decimal threshold (0..14) taking precedence over MaxNota
+	Sort         string   // nota (default), titulo, or universidad
+	Limit        int      // 0 = all matching rows after offset; positive max 5000; negative invalid
+	Offset       int      // 0..100000
 }
 
 // ValidationError signals invalid caller arguments (CLI exit 2, MCP -32602).
@@ -263,6 +274,12 @@ type rawDetalleAmb struct {
 	Ambito               string `json:"ambito"`
 }
 
+var (
+	ratZero     = big.NewRat(0, 1)
+	ratFourteen = big.NewRat(14, 1)
+	ratHundred  = big.NewRat(100, 1)
+)
+
 // ParseExactJSONInt64 validates strict RFC 8259 JSON number grammar and parses an exact
 // int64 without float64 precision loss, underflow-to-zero, or overflow wrap.
 // Resource bounds: token length <= 64 bytes and decimal exponent within [-30, +30].
@@ -301,19 +318,138 @@ func ParseExactJSONInt64(trimmed []byte) (int64, error) {
 	return num.Int64(), nil
 }
 
-// ParseExactJSONFloat64 validates strict RFC 8259 JSON number grammar and parses a finite float64.
-func ParseExactJSONFloat64(trimmed []byte) (float64, error) {
+// ParseBoundedJSONDecimal validates strict RFC 8259 JSON number grammar, enforces bounded
+// token length (<= 64 bytes) and decimal exponent ([-30, +30]), rejects nonzero underflow
+// to float64 zero, and returns both the exact *big.Rat and the float64 value.
+func ParseBoundedJSONDecimal(trimmed []byte) (*big.Rat, float64, error) {
 	if len(trimmed) == 0 || len(trimmed) > 64 {
-		return 0, fmt.Errorf("invalid number token")
+		return nil, 0, fmt.Errorf("invalid number token")
 	}
 	if !isStrictJSONNumber(trimmed) {
-		return 0, fmt.Errorf("expected valid JSON number")
+		return nil, 0, fmt.Errorf("expected valid JSON number")
 	}
-	v, err := strconv.ParseFloat(string(trimmed), 64)
+	s := string(trimmed)
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		exp, err := strconv.Atoi(s[idx+1:])
+		if err != nil || exp > 30 || exp < -30 {
+			return nil, 0, fmt.Errorf("number exponent out of supported range")
+		}
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return nil, 0, fmt.Errorf("invalid numeric token")
+	}
+	v, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("number out of finite range")
+		return nil, 0, fmt.Errorf("number out of finite range")
 	}
-	return v, nil
+	if rat.Sign() != 0 && v == 0 {
+		return nil, 0, fmt.Errorf("nonzero number underflows finite precision")
+	}
+	if v == 0 {
+		v = 0
+	}
+	return rat, v, nil
+}
+
+// ParseExactJSONFloat64 validates strict RFC 8259 JSON number grammar and parses a bounded finite float64.
+func ParseExactJSONFloat64(trimmed []byte) (float64, error) {
+	_, v, err := ParseBoundedJSONDecimal(trimmed)
+	return v, err
+}
+
+// ParseBoundedCutoff parses and validates a cutoff grade threshold strictly within [0, 14]
+// using exact rational arithmetic BEFORE float64 conversion.
+func ParseBoundedCutoff(raw []byte) (*big.Rat, float64, error) {
+	rat, v, err := ParseBoundedJSONDecimal(raw)
+	if err != nil {
+		return nil, 0, err
+	}
+	if rat.Cmp(ratZero) < 0 || rat.Cmp(ratFourteen) > 0 {
+		return nil, 0, fmt.Errorf("cutoff grade must be between 0 and 14")
+	}
+	return rat, v, nil
+}
+
+// HasUnpairedSurrogateEscape reports whether valid JSON bytes contain any string literal
+// with an unpaired UTF-16 surrogate escape (\uD800..\uDFFF without a valid high+low pair).
+// Properly skips escaped backslashes (e.g. \\uD800 is a literal backslash followed by uD800).
+func HasUnpairedSurrogateEscape(raw []byte) bool {
+	inStr := false
+	n := len(raw)
+	for i := 0; i < n; i++ {
+		c := raw[i]
+		if !inStr {
+			if c == '"' {
+				inStr = true
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= n {
+			return false
+		}
+		next := raw[i+1]
+		if next != 'u' {
+			i++ // skip escaped char (including \\, \", etc.)
+			continue
+		}
+		if i+6 > n {
+			return false
+		}
+		u1, ok := parseHex4(raw[i+2 : i+6])
+		if !ok {
+			i++
+			continue
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			// High surrogate MUST be immediately followed by \uXXXX low surrogate.
+			if i+12 > n || raw[i+6] != '\\' || raw[i+7] != 'u' {
+				return true
+			}
+			u2, ok2 := parseHex4(raw[i+8 : i+12])
+			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 11 // loop increments by 1 -> advances past 12 bytes
+			continue
+		}
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			// Lone low surrogate.
+			return true
+		}
+		i += 5
+	}
+	return false
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		var d uint16
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
 }
 
 // isStrictJSONNumber checks RFC 8259 §6 number grammar.

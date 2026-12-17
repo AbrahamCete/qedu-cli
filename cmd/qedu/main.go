@@ -47,12 +47,14 @@ func resolveVersion() string {
 }
 
 func main() {
+	ignoreSIGPIPE()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var opts []qedu.ClientOption
-	if envURL := strings.TrimSpace(os.Getenv("QEDU_BASE_URL")); envURL != "" {
-		validated, err := qedu.ValidateLoopbackBaseURL(envURL)
+	if rawEnvURL, ok := os.LookupEnv("QEDU_BASE_URL"); ok {
+		validated, err := qedu.ValidateLoopbackBaseURL(rawEnvURL)
 		if err != nil {
 			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
 		}

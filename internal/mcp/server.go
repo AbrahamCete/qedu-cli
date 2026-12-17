@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +21,7 @@ import (
 
 const (
 	defaultProtocolVersion      = "2025-06-18"
-	maxFrameBytes               = 10 << 20 // 10 MiB per JSON-RPC line
+	maxFrameBytes               = 10 << 20 // 10 MiB JSON payload per line (excluding trailing LF/CRLF)
 	maxConcurrentToolCalls      = 4
 	maxInflightToolCalls        = 16
 	defaultToolTimeout          = 25 * time.Second
@@ -212,18 +213,24 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(drain time.Duration) {
+	waitWorkers := func(deadline time.Time, boundedDrain bool) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(done)
 		}()
-		if drain <= 0 {
+		if !boundedDrain {
 			sessionCancel()
 			<-done
 			return
 		}
-		timer := time.NewTimer(drain)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			sessionCancel()
+			<-done
+			return
+		}
+		timer := time.NewTimer(remaining)
 		defer timer.Stop()
 		select {
 		case <-done:
@@ -236,16 +243,48 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 		}
 	}
 
+	// shutdown enforces one shared bounded deadline across worker drain, queued sends,
+	// and final writer flush on EOF, while preserving prompt SIGTERM termination.
 	shutdown := func(drain time.Duration) error {
-		waitWorkers(drain)
+		boundedDrain := drain > 0
+		var deadline time.Time
+		if boundedDrain {
+			deadline = time.Now().Add(drain)
+		}
+		waitWorkers(deadline, boundedDrain)
 		close(outCh)
-		if drain > 0 && sessionCtx.Err() == nil {
-			select {
-			case <-writerDone:
-				return getWriteErr()
-			case <-ctx.Done():
+
+		if boundedDrain && ctx.Err() == nil {
+			remaining := time.Until(deadline)
+			if remaining > 0 {
+				timer := time.NewTimer(remaining)
+				defer timer.Stop()
+				select {
+				case <-writerDone:
+					return getWriteErr()
+				case <-ctx.Done():
+					// Prompt SIGTERM fallback below.
+				case <-timer.C:
+					sessionCancel()
+					if werr := getWriteErr(); werr != nil {
+						return werr
+					}
+					return errors.New("stdout flush timed out during EOF shutdown")
+				}
+			} else {
+				select {
+				case <-writerDone:
+					return getWriteErr()
+				default:
+					sessionCancel()
+					if werr := getWriteErr(); werr != nil {
+						return werr
+					}
+					return errors.New("stdout flush timed out during EOF shutdown")
+				}
 			}
 		}
+
 		timer := time.NewTimer(opts.writeShutdownTimeout)
 		defer timer.Stop()
 		select {
@@ -334,7 +373,10 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
 				continue
 			}
-			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
+			if err := validateJSONStreaming(sessionCtx, v, maxJSONValidationDepth); err != nil {
+				if sessionCtx.Err() != nil {
+					return shutdown(0)
+				}
 				extErr = err
 				break
 			}
@@ -350,7 +392,7 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 		}
 
 		var jrpc string
-		if rawJrpc, ok := raw["jsonrpc"]; !ok || json.Unmarshal(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
+		if rawJrpc, ok := raw["jsonrpc"]; !ok || qedu.HasUnpairedSurrogateEscape(rawJrpc) || json.Unmarshal(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
@@ -360,7 +402,7 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 			continue
 		}
 		var method string
-		if rawMethod, ok := raw["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
+		if rawMethod, ok := raw["method"]; !ok || qedu.HasUnpairedSurrogateEscape(rawMethod) || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
@@ -374,13 +416,15 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 		if !hasID {
 			if method == "notifications/cancelled" {
 				if p, ok := raw["params"]; ok {
-					if key, ok := parseCancelledNotificationParams(p); ok {
-						inflightMu.Lock()
-						if entry, exists := inflight[key]; exists {
-							entry.clientCanceled.Store(true)
-							entry.cancel()
+					if err := validateJSONStreaming(sessionCtx, p, maxJSONValidationDepth); err == nil {
+						if key, ok := parseCancelledNotificationParams(p); ok {
+							inflightMu.Lock()
+							if entry, exists := inflight[key]; exists {
+								entry.clientCanceled.Store(true)
+								entry.cancel()
+							}
+							inflightMu.Unlock()
 						}
-						inflightMu.Unlock()
 					}
 				}
 			}
@@ -413,7 +457,10 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 
 		params, hasParams := raw["params"]
 		if hasParams {
-			if err := validateNoDuplicateKeysRecursive(params, 0); err != nil {
+			if err := validateJSONStreaming(sessionCtx, params, maxJSONValidationDepth); err != nil {
+				if sessionCtx.Err() != nil {
+					return shutdown(0)
+				}
 				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
@@ -603,6 +650,9 @@ func serveStdio(ctx context.Context, client *qedu.Client, version string, stdin 
 	}
 }
 
+// readFrames reads newline-delimited JSON-RPC frames while bounding JSON payload bytes
+// to maxFrameBytes (excluding the trailing LF and optional preceding CR) and recovering
+// cleanly after oversized lines.
 func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent) {
 	defer close(out)
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -615,7 +665,7 @@ func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent) {
 			chunk, err := br.ReadSlice('\n')
 			if errors.Is(err, bufio.ErrBufferFull) {
 				if !tooLarge {
-					if buf.Len()+len(chunk) > maxFrameBytes {
+					if buf.Len()+len(chunk) > maxFrameBytes+2 {
 						tooLarge = true
 						buf.Reset()
 					} else {
@@ -624,15 +674,15 @@ func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent) {
 				}
 				continue
 			}
-			if !tooLarge {
-				if buf.Len()+len(chunk) > maxFrameBytes {
-					tooLarge = true
-					buf.Reset()
-				} else {
-					buf.Write(chunk)
-				}
-			}
 			if err != nil {
+				if !tooLarge {
+					if buf.Len()+len(chunk) > maxFrameBytes {
+						tooLarge = true
+						buf.Reset()
+					} else {
+						buf.Write(chunk)
+					}
+				}
 				if errors.Is(err, io.EOF) {
 					if tooLarge {
 						select {
@@ -654,6 +704,28 @@ func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent) {
 				}
 				return
 			}
+
+			// Saw '\n': exclude trailing LF and optional preceding CR from payload cap.
+			if !tooLarge {
+				if len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
+					chunk = chunk[:len(chunk)-1]
+				}
+				if buf.Len()+len(chunk) > maxFrameBytes+1 {
+					tooLarge = true
+					buf.Reset()
+				} else {
+					buf.Write(chunk)
+					b := buf.Bytes()
+					if len(b) > 0 && b[len(b)-1] == '\r' {
+						buf.Truncate(len(b) - 1)
+					}
+					if buf.Len() > maxFrameBytes {
+						tooLarge = true
+						buf.Reset()
+					}
+				}
+			}
+
 			ev := readEvent{tooLarge: tooLarge}
 			if !tooLarge {
 				ev.line = append([]byte(nil), buf.Bytes()...)
@@ -684,12 +756,19 @@ func isJSONWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+// canonicalRequestID validates and canonicalizes a JSON-RPC request/cancellation ID.
+// Numeric IDs use bounded exact integer decoding so equivalent integral spellings
+// (1, 1.0, 1e0) share the same canonical key while string IDs stay distinct and
+// unpaired UTF-16 surrogate escapes are rejected.
 func canonicalRequestID(raw json.RawMessage) (string, bool) {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "", false
 	}
 	if trimmed[0] == '"' {
+		if qedu.HasUnpairedSurrogateEscape(trimmed) {
+			return "", false
+		}
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return "", false
@@ -697,10 +776,7 @@ func canonicalRequestID(raw json.RawMessage) (string, bool) {
 		return "s:" + s, true
 	}
 	if (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-' {
-		if bytes.ContainsAny(trimmed, ".eE") {
-			return "", false
-		}
-		n, err := strconv.ParseInt(string(trimmed), 10, 64)
+		n, err := qedu.ParseExactJSONInt64(trimmed)
 		if err != nil {
 			return "", false
 		}
@@ -726,12 +802,7 @@ func parseCancelledNotificationParams(raw json.RawMessage) (string, bool) {
 			reqIDRaw = v
 			hasReqID = true
 		case "reason":
-			tv := trimJSONWhitespace(v)
-			if len(tv) == 0 || tv[0] != '"' {
-				return "", false
-			}
-			var s string
-			if err := json.Unmarshal(tv, &s); err != nil {
+			if _, err := decodeString(v, "reason"); err != nil {
 				return "", false
 			}
 		case "_meta":
@@ -790,42 +861,102 @@ func parseObjectNoDuplicateKeys(raw []byte) (map[string]json.RawMessage, error) 
 	return fields, nil
 }
 
-func validateNoDuplicateKeysRecursive(raw []byte, depth int) error {
-	if depth > maxJSONValidationDepth {
-		return errors.New("JSON nesting depth exceeded")
-	}
+type jsonContainerFrame struct {
+	kind      byte // '{' or '['
+	expectKey bool
+	seenKeys  map[string]struct{}
+}
+
+// validateJSONStreaming performs single-pass O(N) streaming validation of a JSON value:
+// enforces bounded nesting depth (maxDepth), rejects duplicate object keys at every depth,
+// avoids repeated subtree copying, and observes ctx cancellation periodically.
+func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 {
 		return errors.New("empty JSON value")
 	}
-	switch trimmed[0] {
-	case '{':
-		fields, err := parseObjectNoDuplicateKeys(trimmed)
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+
+	var stack []jsonContainerFrame
+	tokensSeen := 0
+	sawRoot := false
+
+	for {
+		if ctx != nil && tokensSeen&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			if !sawRoot || len(stack) != 0 {
+				return errors.New("unexpected EOF in JSON value")
+			}
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		for _, v := range fields {
-			if err := validateNoDuplicateKeysRecursive(v, depth+1); err != nil {
-				return err
+		tokensSeen++
+
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{':
+				if len(stack) > maxDepth {
+					return errors.New("JSON nesting depth exceeded")
+				}
+				sawRoot = true
+				stack = append(stack, jsonContainerFrame{
+					kind:      '{',
+					expectKey: true,
+					seenKeys:  make(map[string]struct{}),
+				})
+			case '[':
+				if len(stack) > maxDepth {
+					return errors.New("JSON nesting depth exceeded")
+				}
+				sawRoot = true
+				stack = append(stack, jsonContainerFrame{kind: '['})
+			case '}':
+				if len(stack) == 0 || stack[len(stack)-1].kind != '{' {
+					return errors.New("mismatched closing brace")
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+					stack[len(stack)-1].expectKey = true
+				}
+			case ']':
+				if len(stack) == 0 || stack[len(stack)-1].kind != '[' {
+					return errors.New("mismatched closing bracket")
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+					stack[len(stack)-1].expectKey = true
+				}
+			default:
+				return fmt.Errorf("unexpected JSON delimiter %q", delim)
+			}
+			continue
+		}
+
+		sawRoot = true
+		if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
+			top := &stack[len(stack)-1]
+			if top.expectKey {
+				key, ok := tok.(string)
+				if !ok {
+					return errors.New("expected string key")
+				}
+				if _, dup := top.seenKeys[key]; dup {
+					return fmt.Errorf("duplicate key %q", key)
+				}
+				top.seenKeys[key] = struct{}{}
+				top.expectKey = false
+			} else {
+				top.expectKey = true
 			}
 		}
-		return nil
-	case '[':
-		var elems []json.RawMessage
-		if err := json.Unmarshal(trimmed, &elems); err != nil {
-			return err
-		}
-		for _, el := range elems {
-			if err := validateNoDuplicateKeysRecursive(el, depth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		if !json.Valid(trimmed) {
-			return errors.New("invalid JSON value")
-		}
-		return nil
 	}
 }
 
@@ -838,13 +969,8 @@ func validateMetaObject(raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	for k, v := range fields {
-		if err := validateNoDuplicateKeysRecursive(v, 1); err != nil {
-			return err
-		}
-		if k == "progressToken" && !isValidProgressToken(v) {
-			return errors.New("_meta.progressToken must be a string or number")
-		}
+	if v, ok := fields["progressToken"]; ok && !isValidProgressToken(v) {
+		return errors.New("_meta.progressToken must be a string or integer")
 	}
 	return nil
 }
@@ -855,11 +981,15 @@ func isValidProgressToken(raw json.RawMessage) bool {
 		return false
 	}
 	if tv[0] == '"' {
+		if qedu.HasUnpairedSurrogateEscape(tv) {
+			return false
+		}
 		var s string
 		return json.Unmarshal(tv, &s) == nil
 	}
 	if (tv[0] >= '0' && tv[0] <= '9') || tv[0] == '-' {
-		return json.Valid(tv)
+		_, err := qedu.ParseExactJSONInt64(tv)
+		return err == nil
 	}
 	return false
 }
@@ -900,16 +1030,54 @@ func validateToolsListParams(raw json.RawMessage) error {
 				return err
 			}
 		case "cursor":
-			tv := trimJSONWhitespace(v)
-			if len(tv) == 0 || tv[0] != '"' {
+			s, err := decodeString(v, "cursor")
+			if err != nil {
 				return errors.New("cursor must be a string")
 			}
-			var s string
-			if err := json.Unmarshal(tv, &s); err != nil {
-				return errors.New("cursor must be a string")
+			if s != "" {
+				return errors.New("invalid cursor: tools/list does not support pagination")
 			}
 		default:
 			return fmt.Errorf("unexpected parameter %q", k)
+		}
+	}
+	return nil
+}
+
+// validateClientCapabilities validates known MCP ClientCapabilities shapes
+// (roots.listChanged bool, sampling/elicitation/experimental objects) while
+// preserving unknown extension namespaces.
+func validateClientCapabilities(raw json.RawMessage) error {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("capabilities must be a JSON object")
+	}
+	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	if err != nil {
+		return err
+	}
+	if rawRoots, ok := fields["roots"]; ok {
+		tr := trimJSONWhitespace(rawRoots)
+		if len(tr) == 0 || tr[0] != '{' {
+			return errors.New("capabilities.roots must be a JSON object")
+		}
+		rootsFields, err := parseObjectNoDuplicateKeys(tr)
+		if err != nil {
+			return fmt.Errorf("capabilities.roots: %w", err)
+		}
+		if rawLC, okLC := rootsFields["listChanged"]; okLC {
+			tlc := trimJSONWhitespace(rawLC)
+			if !bytes.Equal(tlc, []byte("true")) && !bytes.Equal(tlc, []byte("false")) {
+				return errors.New("capabilities.roots.listChanged must be a boolean")
+			}
+		}
+	}
+	for _, key := range []string{"sampling", "elicitation", "experimental"} {
+		if rawVal, ok := fields[key]; ok {
+			tv := trimJSONWhitespace(rawVal)
+			if len(tv) == 0 || tv[0] != '{' {
+				return fmt.Errorf("capabilities.%s must be a JSON object", key)
+			}
 		}
 	}
 	return nil
@@ -933,36 +1101,43 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 		}
 	}
 	rawProto, okProto := fields["protocolVersion"]
-	var protoReq string
-	if !okProto || len(trimJSONWhitespace(rawProto)) == 0 || trimJSONWhitespace(rawProto)[0] != '"' || json.Unmarshal(rawProto, &protoReq) != nil || strings.TrimSpace(protoReq) == "" {
+	if !okProto {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: protocolVersion must be a non-empty string"}}, false
+	}
+	protoReq, err := decodeString(rawProto, "protocolVersion")
+	if err != nil || strings.TrimSpace(protoReq) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: protocolVersion must be a non-empty string"}}, false
 	}
 	rawCaps, okCaps := fields["capabilities"]
-	trimmedCaps := trimJSONWhitespace(rawCaps)
-	if !okCaps || len(trimmedCaps) == 0 || trimmedCaps[0] != '{' {
+	if !okCaps {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: capabilities must be a JSON object"}}, false
 	}
-	if err := validateNoDuplicateKeysRecursive(trimmedCaps, 0); err != nil {
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: capabilities: " + err.Error()}}, false
+	if err := validateClientCapabilities(rawCaps); err != nil {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: " + err.Error()}}, false
 	}
 	rawClient, okClient := fields["clientInfo"]
 	trimmedClient := trimJSONWhitespace(rawClient)
 	if !okClient || len(trimmedClient) == 0 || trimmedClient[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo must be a JSON object"}}, false
 	}
-	if err := validateNoDuplicateKeysRecursive(trimmedClient, 0); err != nil {
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo: " + err.Error()}}, false
-	}
 	clientFields, err := parseObjectNoDuplicateKeys(trimmedClient)
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo: " + err.Error()}}, false
 	}
-	var clientName string
-	if rn, ok := clientFields["name"]; !ok || len(trimJSONWhitespace(rn)) == 0 || trimJSONWhitespace(rn)[0] != '"' || json.Unmarshal(rn, &clientName) != nil || strings.TrimSpace(clientName) == "" {
+	rn, okN := clientFields["name"]
+	if !okN {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.name must be a non-empty string"}}, false
 	}
-	var clientVer string
-	if rv, ok := clientFields["version"]; !ok || len(trimJSONWhitespace(rv)) == 0 || trimJSONWhitespace(rv)[0] != '"' || json.Unmarshal(rv, &clientVer) != nil || strings.TrimSpace(clientVer) == "" {
+	clientName, err := decodeString(rn, "clientInfo.name")
+	if err != nil || strings.TrimSpace(clientName) == "" {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.name must be a non-empty string"}}, false
+	}
+	rv, okV := clientFields["version"]
+	if !okV {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.version must be a non-empty string"}}, false
+	}
+	clientVer, err := decodeString(rv, "clientInfo.version")
+	if err != nil || strings.TrimSpace(clientVer) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.version must be a non-empty string"}}, false
 	}
 
@@ -992,21 +1167,21 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "qedu_search",
-			Description: "Search Spanish university degrees and masters on QEDU (Ministerio de Ciencia, Innovación y Universidades), with client-side accent-insensitive filtering (CCAA, province, university, public/private, max cutoff grade), sorting, and pagination.",
+			Description: "Search Spanish university degrees and masters on QEDU (Ministerio de Ciencia, Innovación y Universidades), with client-side accent-insensitive filtering (CCAA, province, university, public/private ownership, max cutoff grade), sorting, and pagination.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"query"},
 				"properties": map[string]any{
-					"query":       map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Degree or keyword search query (e.g. 'medicina', 'ingenieria informatica', 'derecho')."},
-					"nivel":       map[string]any{"type": "string", "enum": qedu.ValidSearchLevels, "description": "Degree level filter: GRADO (default), MASTER, or ALL."},
-					"ccaa":        map[string]any{"type": "string", "description": "Optional autonomous community filter (accent-insensitive substring, e.g. 'Andalucia', 'Madrid')."},
-					"provincia":   map[string]any{"type": "string", "description": "Optional province filter (accent-insensitive substring, e.g. 'Sevilla', 'Barcelona')."},
-					"universidad": map[string]any{"type": "string", "description": "Optional university name filter (accent-insensitive substring)."},
+					"query":       map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "pattern": `\S`, "description": "Degree or keyword search query (1..200 Unicode characters, must contain at least one letter or digit without control characters; e.g. 'medicina', 'ingenieria informatica')."},
+					"nivel":       map[string]any{"type": "string", "enum": qedu.ValidSearchLevels, "description": "Degree level filter: GRADO (default), MASTER, or ALL (= GRADO + MASTER; double degrees and doctorates are separate portal levels)."},
+					"ccaa":        map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "pattern": `\S`, "description": "Optional autonomous community filter (1..200 Unicode characters, accent-insensitive substring containing letters or digits, e.g. 'Andalucia', 'Madrid')."},
+					"provincia":   map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "pattern": `\S`, "description": "Optional province filter (1..200 Unicode characters, accent-insensitive substring containing letters or digits, e.g. 'Sevilla', 'Barcelona')."},
+					"universidad": map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "pattern": `\S`, "description": "Optional university name filter (1..200 Unicode characters, accent-insensitive substring containing letters or digits)."},
 					"tipo":        map[string]any{"type": "string", "enum": qedu.ValidUniversityTypes, "description": "Optional university ownership filter: publica or privada."},
-					"max_nota":    map[string]any{"type": "number", "minimum": 0, "maximum": 14, "description": "Optional maximum cutoff grade (0..14). Entries without a numeric cutoff grade (N/A) are excluded when set."},
+					"max_nota":    map[string]any{"type": "number", "minimum": 0, "maximum": 14, "description": "Optional exact maximum cutoff grade (0..14). Entries without a numeric cutoff grade (N/A) are excluded when set."},
 					"sort":        map[string]any{"type": "string", "enum": qedu.ValidSearchSorts, "description": "Client-side sort order: nota (default, highest cutoff first), titulo, or universidad."},
-					"limit":       map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum results to return (default 20; 0 returns all matching rows)."},
+					"limit":       map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum results to return (default 20; 0 returns all matching rows after offset; positive maximum is 5000)."},
 					"offset":      map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "description": "Client-side pagination offset (default 0)."},
 				},
 			},
@@ -1020,39 +1195,39 @@ func listTools() []toolDefinition {
 				"additionalProperties": false,
 				"required":             []string{"cod_tit", "cod_centro", "cod_univ"},
 				"properties": map[string]any{
-					"cod_tit":    map[string]any{"type": "string", "minLength": 1, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU degree code (codTit / cod_tit, e.g. '2501362')."},
-					"cod_centro": map[string]any{"type": "string", "minLength": 1, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU center code (codCentro / cod_centro, e.g. '41008362')."},
-					"cod_univ":   map[string]any{"type": "string", "minLength": 1, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU university code (codUniv / cod_univ, e.g. '017')."},
+					"cod_tit":    map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU degree code (codTit / cod_tit, e.g. '2501362')."},
+					"cod_centro": map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU center code (codCentro / cod_centro, e.g. '41008362')."},
+					"cod_univ":   map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU university code (codUniv / cod_univ, e.g. '017')."},
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "qedu_insertion",
-			Description: "Fetch graduate Social Security labor insertion statistics for a specific Spanish university degree (affiliation rate, self-employed %, permanent contracts %, university contribution group %, and mean contribution base — base media de cotización, NOT average salary).",
+			Description: "Fetch graduate Social Security labor insertion statistics 4 years after graduation for a Spanish university degree (affiliation rate, self-employed %, permanent contracts %, university contribution group %, and annual mean contribution base — base media de cotización, NOT average salary). Verifies the tuple, level, and field_code via qedu_detail first.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"cod_tit", "cod_centro", "cod_univ"},
 				"properties": map[string]any{
-					"cod_tit":    map[string]any{"type": "string", "minLength": 1, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU degree code (cod_tit)."},
-					"cod_centro": map[string]any{"type": "string", "minLength": 1, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU center code (cod_centro)."},
-					"cod_univ":   map[string]any{"type": "string", "minLength": 1, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU university code (cod_univ)."},
-					"nivel":      map[string]any{"type": "string", "enum": qedu.ValidInsertionLevels, "description": "Degree level: GRADO (default) or MASTER."},
-					"ambito":     map[string]any{"type": "string", "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "Optional field-of-study code (field_code / ambito from qedu_detail, e.g. '721')."},
+					"cod_tit":    map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU degree code (cod_tit)."},
+					"cod_centro": map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU center code (cod_centro)."},
+					"cod_univ":   map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU university code (cod_univ)."},
+					"nivel":      map[string]any{"type": "string", "enum": qedu.ValidInsertionLevels, "description": "Optional degree level assertion: GRADO or MASTER (resolved automatically from qedu_detail when omitted; rejected if it contradicts degree details)."},
+					"ambito":     map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "Optional field-of-study code assertion (resolved automatically from qedu_detail when omitted; rejected if it contradicts degree details)."},
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "qedu_compare_field",
-			Description: "Compare Social Security labor insertion indicators by sex (Hombre, Mujer, Ambos sexos) across a QEDU field of study (ambito), including affiliation rate, self-employed %, university contribution group %, and mean contribution base (base media de cotización).",
+			Description: "Compare Social Security labor insertion indicators 4 years after graduation by sex (Hombre, Mujer, Ambos sexos) across a QEDU field of study (ambito), including affiliation rate, self-employed %, university contribution group %, and annual mean contribution base (base media de cotización).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"ambito"},
 				"properties": map[string]any{
-					"ambito": map[string]any{"type": "string", "minLength": 1, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU field-of-study code (e.g. '721' for Medicina, '729' for Otras ciencias de la Salud)."},
+					"ambito": map[string]any{"type": "string", "minLength": 1, "maxLength": 32, "pattern": `^[0-9A-Za-z_-]{1,32}$`, "description": "QEDU field-of-study code (e.g. '721' for Medicina, '729' for Otras ciencias de la Salud)."},
 					"nivel":  map[string]any{"type": "string", "enum": qedu.ValidCompareLevels, "description": "Level code: G (Grado, default) or M (Master)."},
 				},
 			},
@@ -1089,9 +1264,30 @@ func decodeString(raw json.RawMessage, name string) (string, error) {
 	if len(trimmed) == 0 || trimmed[0] != '"' {
 		return "", fmt.Errorf("argument %q must be a string", name)
 	}
+	if qedu.HasUnpairedSurrogateEscape(trimmed) {
+		return "", fmt.Errorf("argument %q contains an unpaired UTF-16 surrogate escape", name)
+	}
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err != nil {
 		return "", fmt.Errorf("argument %q must be a string", name)
+	}
+	return s, nil
+}
+
+func decodeStrictCode(fields map[string]json.RawMessage, name string, required bool) (string, error) {
+	raw, ok := fields[name]
+	if !ok {
+		if required {
+			return "", fmt.Errorf("%s is required", name)
+		}
+		return "", nil
+	}
+	s, err := decodeString(raw, name)
+	if err != nil {
+		return "", err
+	}
+	if qedu.HasInvalidInputText(s) || !qedu.IsValidCodeToken(s) {
+		return "", fmt.Errorf("argument %q must match ^[0-9A-Za-z_-]{1,32}$", name)
 	}
 	return s, nil
 }
@@ -1108,16 +1304,13 @@ func decodeIntegral(raw json.RawMessage, name string, minVal, maxVal int) (int, 
 	return int(n), nil
 }
 
-func decodeFiniteFloat(raw json.RawMessage, name string, minVal, maxVal float64) (float64, error) {
+func decodeBoundedCutoff(raw json.RawMessage, name string) (*big.Rat, float64, error) {
 	trimmed := trimJSONWhitespace(raw)
-	v, err := qedu.ParseExactJSONFloat64(trimmed)
+	rat, v, err := qedu.ParseBoundedCutoff(trimmed)
 	if err != nil {
-		return 0, fmt.Errorf("argument %q must be a finite number", name)
+		return nil, 0, fmt.Errorf("argument %q: %s", name, err.Error())
 	}
-	if v < minVal || v > maxVal {
-		return 0, fmt.Errorf("argument %q must be between %.0f and %.0f", name, minVal, maxVal)
-	}
-	return v, nil
+	return rat, v, nil
 }
 
 func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string) (string, error) {
@@ -1128,6 +1321,9 @@ func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string) (str
 	s, err := decodeString(raw, name)
 	if err != nil {
 		return "", err
+	}
+	if qedu.HasInvalidInputText(s) {
+		return "", fmt.Errorf("%s must not contain control characters", name)
 	}
 	if strings.TrimSpace(s) == "" {
 		return "", fmt.Errorf("%s must not be blank", name)
@@ -1174,12 +1370,25 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 		if upErr.Blocked {
 			code = "rate_limited"
 		}
+		errObj := map[string]any{
+			"code":    code,
+			"message": upErr.Error(),
+		}
+		if upErr.StatusCode > 0 {
+			errObj["status_code"] = upErr.StatusCode
+		}
+		if upErr.RetryAfter != "" {
+			errObj["retry_after"] = upErr.RetryAfter
+		}
+		return toolJSONResponse(id, map[string]any{
+			"error": errObj,
+		}, true)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		return toolJSONResponse(id, map[string]any{
 			"error": map[string]any{
-				"code":        code,
-				"message":     upErr.Error(),
-				"status_code": upErr.StatusCode,
-				"retry_after": upErr.RetryAfter,
+				"code":    "timeout",
+				"message": "request timed out",
 			},
 		}, true)
 	}
@@ -1212,8 +1421,11 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 		}
 	}
 	rawName, okName := topFields["name"]
-	var toolName string
-	if !okName || len(trimJSONWhitespace(rawName)) == 0 || trimJSONWhitespace(rawName)[0] != '"' || json.Unmarshal(rawName, &toolName) != nil || strings.TrimSpace(toolName) == "" {
+	if !okName {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: name must be a non-empty string"}}
+	}
+	toolName, err := decodeString(rawName, "name")
+	if err != nil || strings.TrimSpace(toolName) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: name must be a non-empty string"}}
 	}
 	rawArgs := topFields["arguments"]
@@ -1249,8 +1461,8 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if strings.TrimSpace(v) == "" {
-				return invalidParamsError(id, "ccaa must not be empty")
+			if qedu.HasInvalidInputText(v) || strings.TrimSpace(v) == "" {
+				return invalidParamsError(id, "ccaa must not be empty or contain control characters")
 			}
 			opts.CCAA = v
 		}
@@ -1259,8 +1471,8 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if strings.TrimSpace(v) == "" {
-				return invalidParamsError(id, "provincia must not be empty")
+			if qedu.HasInvalidInputText(v) || strings.TrimSpace(v) == "" {
+				return invalidParamsError(id, "provincia must not be empty or contain control characters")
 			}
 			opts.Provincia = v
 		}
@@ -1269,8 +1481,8 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
-			if strings.TrimSpace(v) == "" {
-				return invalidParamsError(id, "universidad must not be empty")
+			if qedu.HasInvalidInputText(v) || strings.TrimSpace(v) == "" {
+				return invalidParamsError(id, "universidad must not be empty or contain control characters")
 			}
 			opts.Universidad = v
 		}
@@ -1285,11 +1497,12 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 			opts.Tipo = v
 		}
 		if r, ok := fields["max_nota"]; ok {
-			v, err := decodeFiniteFloat(r, "max_nota", 0, 14)
+			rat, v, err := decodeBoundedCutoff(r, "max_nota")
 			if err != nil {
 				return invalidParamsError(id, err.Error())
 			}
 			opts.MaxNota = &v
+			opts.MaxNotaExact = rat
 		}
 		if r, ok := fields["sort"]; ok {
 			v, err := decodeString(r, "sort")
@@ -1329,15 +1542,15 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		codTit, err := decodeRequiredNonBlank(fields, "cod_tit")
+		codTit, err := decodeStrictCode(fields, "cod_tit", true)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		codCentro, err := decodeRequiredNonBlank(fields, "cod_centro")
+		codCentro, err := decodeStrictCode(fields, "cod_centro", true)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		codUniv, err := decodeRequiredNonBlank(fields, "cod_univ")
+		codUniv, err := decodeStrictCode(fields, "cod_univ", true)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
@@ -1355,19 +1568,21 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		codTit, err := decodeRequiredNonBlank(fields, "cod_tit")
+		codTit, err := decodeStrictCode(fields, "cod_tit", true)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		codCentro, err := decodeRequiredNonBlank(fields, "cod_centro")
+		codCentro, err := decodeStrictCode(fields, "cod_centro", true)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		codUniv, err := decodeRequiredNonBlank(fields, "cod_univ")
+		codUniv, err := decodeStrictCode(fields, "cod_univ", true)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		nivel := "GRADO"
+		// Keep omitted nivel distinct from explicit GRADO so Client.Insertion resolves
+		// authoritative level and field_code from qedu_detail.
+		nivel := ""
 		if r, ok := fields["nivel"]; ok {
 			v, err := decodeString(r, "nivel")
 			if err != nil {
@@ -1378,16 +1593,9 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 			}
 			nivel = v
 		}
-		var ambito string
-		if r, ok := fields["ambito"]; ok {
-			v, err := decodeString(r, "ambito")
-			if err != nil {
-				return invalidParamsError(id, err.Error())
-			}
-			if strings.TrimSpace(v) == "" {
-				return invalidParamsError(id, "ambito must not be empty")
-			}
-			ambito = v
+		ambito, err := decodeStrictCode(fields, "ambito", false)
+		if err != nil {
+			return invalidParamsError(id, err.Error())
 		}
 		if err := qedu.ValidateInsertionOptions(codTit, codCentro, codUniv, nivel, ambito); err != nil {
 			return mapDomainError(id, err)
@@ -1403,7 +1611,7 @@ func handleToolCall(ctx context.Context, client *qedu.Client, id json.RawMessage
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
-		ambito, err := decodeRequiredNonBlank(fields, "ambito")
+		ambito, err := decodeStrictCode(fields, "ambito", true)
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
