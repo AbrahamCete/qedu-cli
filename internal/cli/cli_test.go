@@ -1,0 +1,398 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/AbrahamCete/qedu-cli/internal/qedu"
+)
+
+type errWriter struct {
+	err error
+}
+
+func (w errWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func newTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		vals, _ := url.ParseQuery(string(body))
+		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+		switch vals.Get("action") {
+		case "tarjeta":
+			if vals.Get("consulta") == "rate_limit" {
+				w.Header().Set("Retry-After", "30")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if vals.Get("consulta") == "ansi_test" {
+				_, _ = w.Write([]byte(`[{
+					"codTitula":"1",
+					"ccaa":"Andalucía",
+					"titulacion":"Grado \u001b[31mMalicioso\u001b[0m \u202eRTO",
+					"tipoUniversidad":"Pública",
+					"nombreCentro":"Centro",
+					"tipoCentro":"Propio",
+					"nombreUniversidad":"Universidad \u009bTest",
+					"notaCorte":"12.50",
+					"nivel":"GRADO",
+					"codCentro":"2",
+					"codUniv":"3",
+					"anio":"2025-2026",
+					"provincia":"Sevilla",
+					"modalidad":"1",
+					"idiomaextranjero":"0"
+				}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{
+				"codTitula":"2501362",
+				"ccaa":"Andalucía",
+				"titulacion":"Grado en Medicina",
+				"tipoUniversidad":"Pública",
+				"nombreCentro":"Facultad de Medicina",
+				"tipoCentro":"Propio",
+				"nombreUniversidad":"Universidad de Sevilla",
+				"notaCorte":"13.34",
+				"nivel":"GRADO",
+				"codCentro":"41008362",
+				"codUniv":"017",
+				"anio":"2025-2026",
+				"provincia":"Sevilla",
+				"modalidad":"1",
+				"idiomaextranjero":"0"
+			}]`))
+		case "detalle":
+			if vals.Get("codTit") == "missing" {
+				_, _ = w.Write([]byte(`""`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"titulacion":"Grado en Medicina",
+				"nombreCentro":"Facultad de Medicina",
+				"tipoCentro":"Propio",
+				"modalidad":"Presencial",
+				"idiomaextranjero":"No",
+				"plazas":"352",
+				"tasas":"94,92",
+				"enlace":"https://www.us.es/estudiar",
+				"tipoUniversidad":"Pública",
+				"nombreUniversidad":"Universidad de Sevilla",
+				"ccaa":"Andalucía",
+				"provincia":"Sevilla",
+				"creditos":"360",
+				"precio":"12,62 €",
+				"notaCorte":"13,34",
+				"notaCorteAnt":"13,45",
+				"notaAdmision":"N/D",
+				"ambito":"721",
+				"nivel":"GRADO",
+				"anioActual":"2025-2026",
+				"anioAnterior":"2024-2025"
+			}`))
+		case "detalleIn":
+			if vals.Get("codTit") == "missing" {
+				_, _ = w.Write([]byte(`""`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"tasaAfiliacion":"94,92%",
+				"porcentajeAutonomos":"0%",
+				"porcentajeIndefinidos":"2,35%",
+				"porcentajeCotizacion":"100%",
+				"baseMedia":"41 826,33 €"
+			}`))
+		case "detalleAmb":
+			if vals.Get("ambito") == "999" {
+				_, _ = w.Write([]byte(`""`))
+				return
+			}
+			_, _ = w.Write([]byte(`[
+				{"tasaAfiliacion":"93,47","porcentajeAutonomos":"0,95","porcentajeCotizacion":"99,45","baseMedia":"44 526,31","sexo":"Hombre","ambito":"Medicina"},
+				{"tasaAfiliacion":"94,03","porcentajeAutonomos":"0,81","porcentajeCotizacion":"99,79","baseMedia":"43 974,77","sexo":"Mujer","ambito":"Medicina"}
+			]`))
+		}
+	}))
+}
+
+func TestEffectiveHumanFlag(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "none", args: []string{"search", "medicina"}, want: false},
+		{name: "bare --human", args: []string{"search", "medicina", "--human"}, want: true},
+		{name: "single dash -human", args: []string{"-human"}, want: true},
+		{name: "explicit false overrides true", args: []string{"--human", "--human=false"}, want: false},
+		{name: "explicit 1", args: []string{"--human=1"}, want: true},
+		{name: "after double dash ignored", args: []string{"search", "--", "--human"}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := EffectiveHumanFlag(tt.args); got != tt.want {
+				t.Fatalf("EffectiveHumanFlag(%v) = %v, want %v", tt.args, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAppCommandsAndExitCodes(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	client := qedu.NewClient(qedu.WithBaseURL(srv.URL), qedu.WithRetryDelay(0))
+
+	tests := []struct {
+		name       string
+		args       []string
+		wantCode   int
+		wantStdout string
+		wantStderr string
+	}{
+		{
+			name:       "no args shows usage",
+			args:       nil,
+			wantCode:   ExitOK,
+			wantStdout: "qedu — Spain QEDU",
+		},
+		{
+			name:       "version json",
+			args:       []string{"version"},
+			wantCode:   ExitOK,
+			wantStdout: `"version": "1.2.3"`,
+		},
+		{
+			name:       "version human",
+			args:       []string{"version", "--human"},
+			wantCode:   ExitOK,
+			wantStdout: "qedu-cli 1.2.3",
+		},
+		{
+			name:       "help search",
+			args:       []string{"help", "search"},
+			wantCode:   ExitOK,
+			wantStdout: "Usage: qedu search",
+		},
+		{
+			name:       "help unknown topic",
+			args:       []string{"help", "bogus"},
+			wantCode:   ExitUsage,
+			wantStderr: `"code": "invalid_arguments"`,
+		},
+		{
+			name:       "help rejects flag",
+			args:       []string{"help", "--human"},
+			wantCode:   ExitUsage,
+			wantStderr: "unknown flag",
+		},
+		{
+			name:       "unknown command",
+			args:       []string{"nonexistent"},
+			wantCode:   ExitUsage,
+			wantStderr: "unknown command",
+		},
+		{
+			name:       "search json with interleaved flags",
+			args:       []string{"search", "--nivel", "GRADO", "medicina", "--limit", "5"},
+			wantCode:   ExitOK,
+			wantStdout: `"cod_tit": "2501362"`,
+		},
+		{
+			name:       "search human",
+			args:       []string{"search", "medicina", "--human"},
+			wantCode:   ExitOK,
+			wantStdout: "Universidad de Sevilla",
+		},
+		{
+			name:       "search rejects empty flag value",
+			args:       []string{"search", "medicina", "--ccaa="},
+			wantCode:   ExitUsage,
+			wantStderr: "--ccaa must not be empty",
+		},
+		{
+			name:       "search rejects option-looking value",
+			args:       []string{"search", "medicina", "--ccaa", "--human"},
+			wantCode:   ExitUsage,
+			wantStderr: "requires a value",
+		},
+		{
+			name:       "search rejects invalid max-nota",
+			args:       []string{"search", "medicina", "--max-nota", "20"},
+			wantCode:   ExitUsage,
+			wantStderr: "invalid max-nota",
+		},
+		{
+			name:       "search rejects non-positive timeout",
+			args:       []string{"search", "medicina", "--timeout", "0s"},
+			wantCode:   ExitUsage,
+			wantStderr: "--timeout must be greater than 0",
+		},
+		{
+			name:       "search rate limit returns exit 1",
+			args:       []string{"search", "rate_limit"},
+			wantCode:   ExitUpstream,
+			wantStderr: `"code": "rate_limited"`,
+		},
+		{
+			name:       "detail json",
+			args:       []string{"detail", "--tit", "2501362", "--centro", "41008362", "--univ", "017"},
+			wantCode:   ExitOK,
+			wantStdout: `"price_per_credit_eur": 12.62`,
+		},
+		{
+			name:       "detail human",
+			args:       []string{"detail", "--tit", "2501362", "--centro", "41008362", "--univ", "017", "--human"},
+			wantCode:   ExitOK,
+			wantStdout: "Grado en Medicina",
+		},
+		{
+			name:       "detail missing required flag",
+			args:       []string{"detail", "--tit", "2501362", "--centro", "41008362"},
+			wantCode:   ExitUsage,
+			wantStderr: "--univ is required",
+		},
+		{
+			name:       "detail not found returns exit 3",
+			args:       []string{"detail", "--tit", "missing", "--centro", "41008362", "--univ", "017"},
+			wantCode:   ExitNotFound,
+			wantStderr: `"code": "not_found"`,
+		},
+		{
+			name:       "insertion json",
+			args:       []string{"insertion", "--tit", "2501362", "--centro", "41008362", "--univ", "017", "--nivel", "GRADO", "--ambito", "721"},
+			wantCode:   ExitOK,
+			wantStdout: `"contribution_base_eur": 41826.33`,
+		},
+		{
+			name:       "insertion human clarifies contribution base",
+			args:       []string{"insertion", "--tit", "2501362", "--centro", "41008362", "--univ", "017", "--human"},
+			wantCode:   ExitOK,
+			wantStdout: "Mean contribution base",
+		},
+		{
+			name:       "insertion not found returns exit 3",
+			args:       []string{"insertion", "--tit", "missing", "--centro", "41008362", "--univ", "017"},
+			wantCode:   ExitNotFound,
+			wantStderr: `"code": "not_found"`,
+		},
+		{
+			name:       "compare json",
+			args:       []string{"compare", "--ambito", "721", "--nivel", "G"},
+			wantCode:   ExitOK,
+			wantStdout: `"field_name": "Medicina"`,
+		},
+		{
+			name:       "compare human",
+			args:       []string{"compare", "--ambito", "721", "--nivel", "G", "--human"},
+			wantCode:   ExitOK,
+			wantStdout: "Hombre",
+		},
+		{
+			name:       "compare missing ambito returns exit 2",
+			args:       []string{"compare"},
+			wantCode:   ExitUsage,
+			wantStderr: "--ambito is required",
+		},
+		{
+			name:       "compare not found returns exit 3",
+			args:       []string{"compare", "--ambito", "999", "--nivel", "G"},
+			wantCode:   ExitNotFound,
+			wantStderr: `"code": "not_found"`,
+		},
+		{
+			name:       "mcp rejects extra args",
+			args:       []string{"mcp", "--human"},
+			wantCode:   ExitUsage,
+			wantStderr: "mcp does not accept arguments",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			app := &App{
+				Version: "1.2.3",
+				Client:  client,
+				Stdin:   strings.NewReader(""),
+				Stdout:  &stdout,
+				Stderr:  &stderr,
+			}
+			code := app.Run(context.Background(), tt.args)
+			if code != tt.wantCode {
+				t.Fatalf("code=%d, want %d (stdout=%q stderr=%q)", code, tt.wantCode, stdout.String(), stderr.String())
+			}
+			if tt.wantStdout != "" && !strings.Contains(stdout.String(), tt.wantStdout) {
+				t.Fatalf("stdout %q missing %q", stdout.String(), tt.wantStdout)
+			}
+			if tt.wantStderr != "" && !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Fatalf("stderr %q missing %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestHumanSanitizationAndJSONErrorEscaping(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	client := qedu.NewClient(qedu.WithBaseURL(srv.URL), qedu.WithRetryDelay(0))
+	var stdout, stderr bytes.Buffer
+	app := &App{Version: "1.0.0", Client: client, Stdout: &stdout, Stderr: &stderr}
+	code := app.Run(context.Background(), []string{"search", "ansi_test", "--human"})
+	if code != ExitOK {
+		t.Fatalf("unexpected code=%d stderr=%q", code, stderr.String())
+	}
+	out := stdout.String()
+	if strings.Contains(out, "\x1b") || strings.Contains(out, "\u202e") || strings.Contains(out, "\u009b") {
+		t.Fatalf("human output contained unsanitized ANSI/BiDi/C1 controls: %q", out)
+	}
+	if !strings.Contains(out, "Grado Malicioso RTO") {
+		t.Fatalf("expected sanitized text preserved, got %q", out)
+	}
+
+	var errBuf bytes.Buffer
+	ec := WriteError(&errBuf, false, &qedu.ValidationError{Message: "bad \u202einput\u009b"})
+	if ec != ExitUsage {
+		t.Fatalf("expected ExitUsage, got %d", ec)
+	}
+	rawErr := errBuf.String()
+	if strings.Contains(rawErr, "\u202e") || strings.Contains(rawErr, "\u009b") {
+		t.Fatalf("JSON stderr leaked raw BiDi/C1 control: %q", rawErr)
+	}
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(errBuf.Bytes(), &parsed); err != nil {
+		t.Fatalf("stderr not valid JSON: %v", err)
+	}
+	if parsed.Error.Message != "bad \u202einput\u009b" {
+		t.Fatalf("decoded JSON message altered: %q", parsed.Error.Message)
+	}
+}
+
+func TestStdoutWriteErrorPropagatesExit1(t *testing.T) {
+	var stderr bytes.Buffer
+	app := &App{
+		Version: "1.0.0",
+		Stdout:  errWriter{err: errors.New("disk full")},
+		Stderr:  &stderr,
+	}
+	code := app.Run(context.Background(), []string{"version"})
+	if code != ExitUpstream {
+		t.Fatalf("expected ExitUpstream (1) on stdout write failure, got %d (stderr=%q)", code, stderr.String())
+	}
+}
